@@ -659,6 +659,14 @@ impl Windows {
 }
 
 impl Surfaces for Windows {
+    fn confirm_pill_visible(&mut self) -> ResultOf<()> {
+        flush()?;
+        if unsafe { IsWindowVisible(self.pill.hwnd) } == 0 {
+            return Err(OverlayError::sharing_unavailable());
+        }
+        Ok(())
+    }
+
     fn clean_recording(&self) -> bool {
         hud_snapshot::clean_recording()
     }
@@ -809,7 +817,7 @@ impl Surfaces for Windows {
             Some((u.pill_bounds, u.pill)),
             u.panel.map(|(img, b)| (b, img)),
             u.panel.is_none(),
-            u.canvas.map(|img| (u.workspace, img)),
+            u.recording_canvas.map(|img| (u.workspace, img)),
         );
         Ok(())
     }
