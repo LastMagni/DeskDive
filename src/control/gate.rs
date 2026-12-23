@@ -709,8 +709,12 @@ fn visible_enter_frame(
         return None;
     }
     let visible = geometry.visible_frame_bounds?;
-    let right = visible.x.checked_add_unsigned(visible.width.checked_sub(1)?)?;
-    let bottom = visible.y.checked_add_unsigned(visible.height.checked_sub(1)?)?;
+    let right = visible
+        .x
+        .checked_add_unsigned(visible.width.checked_sub(1)?)?;
+    let bottom = visible
+        .y
+        .checked_add_unsigned(visible.height.checked_sub(1)?)?;
     let contains = |r: Rect| r.contains(visible.x, visible.y) && r.contains(right, bottom);
     if !contains(geometry.outer_bounds) {
         return None;
