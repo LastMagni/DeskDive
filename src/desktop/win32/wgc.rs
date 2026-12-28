@@ -1160,4 +1160,41 @@ mod observation_tests {
         cycle(&mut cache, area);
         assert_eq!(cache.items.len(), 1);
     }
+
+    #[test]
+    #[ignore = "requires hardware WGC on an interactive Windows desktop"]
+    fn sequential_observations_read_frames_from_distinct_sessions_and_pools() {
+        const IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+
+        let _pixels = super::super::PhysicalPixels::enter().unwrap();
+        let (monitors, revision) = super::super::enumerate_topology().unwrap();
+        let area = monitors
+            .iter()
+            .find(|monitor| monitor.primary)
+            .unwrap()
+            .bounds;
+        let output = (area.width, area.height);
+        let mut cache = Observations::default();
+        cache.topology(revision);
+        let guard = super::super::reserve_clean_capture().unwrap();
+
+        let mut observe = || {
+            let capture = cache.prepare(area).unwrap().expect("hardware WGC required");
+            let session = capture.session.query::<IUnknown_Vtbl>(IUNKNOWN).unwrap();
+            let pool = capture.pool.query::<IUnknown_Vtbl>(IUNKNOWN).unwrap();
+            let frame = capture
+                .observe(&guard, output, None)
+                .expect("fresh WGC frame");
+            assert_eq!(frame.dimensions(), output);
+            cache.flush();
+            (session, pool)
+        };
+
+        // Observe consumes and closes each capture. Keep the first COM
+        // identities alive so their addresses cannot be reused for the second.
+        let (first_session, first_pool) = observe();
+        let (second_session, second_pool) = observe();
+        assert_ne!(first_session.0, second_session.0, "WGC session reused");
+        assert_ne!(first_pool.0, second_pool.0, "WGC frame pool reused");
+    }
 }
