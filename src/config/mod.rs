@@ -23,6 +23,7 @@ pub mod migrate;
 pub mod persist;
 pub mod policy;
 pub mod shell;
+pub use crate::shell::ShellRoute;
 pub use shell::{PromptTarget, ShellProfile, ShellSettings};
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
@@ -31,6 +32,30 @@ pub use memory::{
     EpochSnapshot, MemoryConfig, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
 };
 pub use policy::{BlockedRegion, BoundariesConfig};
+
+/// Observation policy for one visibility revision. The backend owns the revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveVisibility {
+    pub privacy: PrivacyConfig,
+    pub protect_password_managers: bool,
+}
+
+/// Private apps also block observation. Actuation-only rules never grant visibility.
+pub fn effective_visibility(
+    privacy: &PrivacyConfig,
+    boundaries: &BoundariesConfig,
+) -> EffectiveVisibility {
+    let mut privacy = privacy.clone();
+    for app in &boundaries.private_apps {
+        if !privacy.excluded_apps.contains(app) {
+            privacy.excluded_apps.push(app.clone());
+        }
+    }
+    EffectiveVisibility {
+        privacy,
+        protect_password_managers: boundaries.protect_password_managers,
+    }
+}
 
 pub fn default_config_dir() -> Option<PathBuf> {
     std::env::home_dir().as_deref().map(config_dir)
@@ -526,6 +551,10 @@ pub struct ControlSettings {
     pub min_speech_ms: u64,
     pub max_session_micro_usd: Option<u64>,
     pub model_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_task_responses: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_task_secs: Option<u64>,
     pub monitor_id: Option<String>,
     pub verify_roi: Option<Rect>,
     pub x11_repeat_key_gap_ms: Option<u64>,
@@ -555,7 +584,7 @@ pub struct ControlSettings {
     pub visible_reply_bytes: Option<usize>,
 }
 
-pub const HARD_MAX_HOLD_MS: u16 = 1_000;
+pub const HARD_MAX_HOLD_MS: u16 = 10_000;
 pub const DEFAULT_VISIBLE_REPLY_BYTES: usize = 32 * 1024;
 pub const MIN_VISIBLE_REPLY_BYTES: usize = 2_000;
 pub const MAX_VISIBLE_REPLY_BYTES: usize = 262_144;
@@ -576,6 +605,8 @@ impl Default for ControlSettings {
             min_speech_ms: 100,
             max_session_micro_usd: None,
             model_timeout_secs: None,
+            max_task_responses: None,
+            max_task_secs: None,
             monitor_id: None,
             verify_roi: None,
             x11_repeat_key_gap_ms: None,
@@ -1232,6 +1263,10 @@ impl AppConfig {
         }
         ControlValidation::model_timeout_secs(self.control.model_timeout_secs)
             .map_err(|_| invalid("model_timeout_secs must be positive"))?;
+        ControlValidation::max_task_responses(self.control.max_task_responses)
+            .map_err(|_| invalid("max_task_responses must be at least 1 (omit for unlimited)"))?;
+        ControlValidation::max_task_secs(self.control.max_task_secs)
+            .map_err(|_| invalid("max_task_secs must be at least 1 (omit for unlimited)"))?;
         if self
             .control
             .verify_roi

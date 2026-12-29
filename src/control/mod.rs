@@ -24,9 +24,11 @@ pub mod policy;
 pub mod validation;
 mod work;
 
+pub use crate::desktop::ProtectionState;
 pub use crate::models::ExchangeRef;
 pub use crate::surface::{
-    SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture, SurfaceKind,
+    AdmissionStamp, SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture,
+    SurfaceKind,
 };
 pub use block::{ActionBlock, ActionBlockStep, BlockOutcome, Workflow, WorkflowStep};
 pub use canvas::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
@@ -50,11 +52,25 @@ use crate::desktop::{
     CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
     Rect,
 };
-use crate::host::{PostAction, SubmitOptions};
+use crate::host::{ClientId, PostAction, RequestId, SubmitOptions};
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
 use crate::overlay::{HudTarget, Overlay, OverlayError, OverlayShape, PlanPreview};
 
 pub(crate) const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+pub const HOLD_RENEW_INTERVAL: Duration = Duration::from_millis(25);
+pub const HOLD_LEASE_TTL: Duration = Duration::from_millis(60);
+pub const RELEASE_IO_LIMIT: Duration = Duration::from_millis(20);
+pub const STOP_DEADLINE: Duration = Duration::from_millis(100);
+pub const MAX_RENEWABLE_HOLD_MS: u16 = crate::config::HARD_MAX_HOLD_MS;
+
+/// Protection discovered after dispatch, optionally tied to a numbered client request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateProtected {
+    pub step: StepRef,
+    pub binding: SurfaceBinding,
+    pub external: Option<(ClientId, RequestId)>,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,20 +114,25 @@ pub struct TaskFinish {
 }
 
 /// Absolute deadlines. Starting a response, action or wait never extends the task.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TaskDeadlines {
-    pub task_end: Instant,
-    pub responses_left: u32,
+    pub task_end: Option<Instant>,
+    pub responses_left: Option<u32>,
     pub response_end: Option<Instant>,
     pub action_end: Option<Instant>,
     pub wait_end: Option<Instant>,
 }
 
-impl Default for TaskDeadlines {
-    fn default() -> Self {
+impl TaskDeadlines {
+    pub fn from_control(control: &ControlConfig) -> Self {
+        let now = Instant::now();
+        let task_end = control.max_task_secs.map(|secs| {
+            now.checked_add(Duration::from_secs(secs))
+                .unwrap_or_else(|| now + Duration::from_secs(u32::MAX.into()))
+        });
         Self {
-            task_end: Instant::now() + Duration::from_secs(15 * 60),
-            responses_left: 128,
+            task_end,
+            responses_left: control.max_task_responses,
             response_end: None,
             action_end: None,
             wait_end: None,
@@ -439,6 +460,8 @@ impl StillExportNotice {
 pub enum Update {
     #[serde(skip)]
     StillExport,
+    #[serde(skip)]
+    Hold(HoldSpec),
     Begin(Kind),
     Delta(Fragment),
     Ready(Action),
@@ -459,6 +482,7 @@ impl std::fmt::Debug for Update {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::StillExport { .. } => "Update::StillExport",
+            Self::Hold(_) => "Update::Hold",
             Self::Begin { .. } => "Update::Begin",
             Self::Delta { .. } => "Update::Delta",
             Self::Ready { .. } => "Update::Ready",
@@ -952,6 +976,8 @@ pub struct ControlConfig {
     /// Retained for source compatibility. Physical stop always uses 350 ms.
     pub double_escape_window: Duration,
     pub model_timeout: Duration,
+    pub max_task_responses: Option<u32>,
+    pub max_task_secs: Option<u64>,
     pub capture: CaptureRequest,
     pub background: crate::config::BackgroundConfig,
     pub audio_topology: crate::config::AudioTopologyConfig,
@@ -1023,6 +1049,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             deadband_px: 6.,
             double_escape_window: DOUBLE_ESCAPE_WINDOW,
             model_timeout: Duration::from_secs(settings.model_timeout_secs.unwrap_or(60)),
+            max_task_responses: settings.max_task_responses,
+            max_task_secs: settings.max_task_secs,
             capture: CaptureRequest {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
@@ -1244,7 +1272,7 @@ pub enum ControlTimelineEvent {
     TakeoverReleased {
         input_at_ns: u64,
         released_at_ns: u64,
-        held_after: usize,
+        held_after: Option<usize>,
     },
 }
 
@@ -1307,6 +1335,8 @@ impl ControlHandle {
         runtime: ControlRuntime,
     ) -> Result<Self, ControlError> {
         ControlValidation::model_timeout(config.model_timeout)?;
+        ControlValidation::max_task_responses(config.max_task_responses)?;
+        ControlValidation::max_task_secs(config.max_task_secs)?;
         crate::config::shell::validate(&config.shell, &config.shells, config.prompt_target)
             .map_err(ControlError::InvalidRequest)?;
         if config.memory.snapshot.as_ref().is_some_and(|snapshot| {

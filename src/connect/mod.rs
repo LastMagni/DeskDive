@@ -68,12 +68,102 @@ pub fn disconnect(
 ) -> io::Result<ConnectOutcome> {
     update(host, None, config_path_override)
 }
+fn is_link_metadata(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
+fn linked_path_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn ensure_unlinked_for_edit(path: &Path) -> io::Result<Option<fs::Permissions>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_link_metadata(&meta) {
+        return Err(linked_path_error(
+            "host config path is a symbolic link; pass --host-config with the target file",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(linked_path_error("host config path is not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(linked_path_error(
+                "host config path has multiple hard links; refusing to split the shared file",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        };
+
+        let file = fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` keeps the handle live and `info` is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(linked_path_error(
+                "host config path is a symbolic link; pass --host-config with the target file",
+            ));
+        }
+        if info.nNumberOfLinks > 1 {
+            return Err(linked_path_error(
+                "host config path has multiple hard links; refusing to split the shared file",
+            ));
+        }
+    }
+    Ok(Some(meta.permissions()))
+}
+
 fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Result<ConnectOutcome> {
     let path = host.config_path(path)?;
     let original = match fs::read_to_string(&path) {
         Ok(s) => Some(s),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::symlink_metadata(&path) {
+            Ok(meta) if is_link_metadata(&meta) => {
+                return Err(linked_path_error(
+                    "host config path is an unresolved link; pass --host-config with the target file",
+                ));
+            }
+            Ok(_) => return Err(e),
+            Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => None,
+            Err(meta_err) => return Err(meta_err),
+        },
+        Err(e) => {
+            if e.kind() != io::ErrorKind::PermissionDenied
+                && fs::symlink_metadata(&path).is_ok_and(|meta| is_link_metadata(&meta))
+            {
+                return Err(linked_path_error(
+                    "host config path is an unresolved link; pass --host-config with the target file",
+                ));
+            }
+            return Err(e);
+        }
     };
     let next = descriptor::edit(host, original.as_deref(), binary)?;
     let Some((outcome, next)) = next else {
@@ -83,7 +173,11 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
             ConnectOutcome::AlreadyDisconnected
         });
     };
-    if let Some(parent) = path.parent() {
+    let existing_permissions = ensure_unlinked_for_edit(&path)?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(uuid::Uuid::new_v4().to_string());
@@ -95,8 +189,8 @@ fn update(host: HostKind, binary: Option<&str>, path: Option<&Path>) -> io::Resu
     }
     let mut f = opts.write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        if original.is_some() {
-            f.set_permissions(fs::metadata(&path)?.permissions())?;
+        if let Some(permissions) = existing_permissions {
+            f.set_permissions(permissions)?;
         }
         f.write_all(next.as_bytes())?;
         f.sync_all()?;
@@ -383,4 +477,42 @@ fn edit_toml(raw: &str, binary: Option<&str>) -> io::Result<Option<(ConnectOutco
         ConnectOutcome::Removed
     };
     Ok(Some((outcome, doc.to_string())))
+}
+
+/// Invocation-local MCP registration. Only the Owner publishes a bound client.
+#[derive(Clone, Copy)]
+pub(crate) enum McpState {
+    Pending,
+    Bound(crate::host::ClientId),
+    Finished,
+    Retired,
+}
+
+pub(crate) struct ShellPermission {
+    pub changes_desktop: bool,
+    pub run: uuid::Uuid,
+    pub origin: crate::control::ProposalOrigin,
+    pub client: crate::host::ClientId,
+    pub reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// Kept with the committed handle, including across a failed continuation.
+pub(crate) struct ShellHome(pub std::path::PathBuf);
+
+impl Drop for ShellHome {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) struct ShellLink {
+    pub relay: Option<(
+        crate::models::exchange::relay::Dispatch,
+        std::sync::Arc<ShellHome>,
+    )>,
+    pub bound: tokio::sync::watch::Receiver<McpState>,
+    pub permissions: tokio::sync::mpsc::Sender<ShellPermission>,
+    pub completion: std::sync::Arc<crate::shell::ShellCompletion>,
+    pub progress: tokio::sync::mpsc::Sender<crate::shell::ShellPhase>,
+    pub revoked: tokio::sync::watch::Sender<Option<crate::shell::ShellFailure>>,
 }

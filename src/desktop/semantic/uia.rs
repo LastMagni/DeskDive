@@ -677,12 +677,43 @@ fn push_node(
     ) && state == EntryState::Clear
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ButtonPasswordClearance {
+    Clear,
+    Protected,
+    Incomplete,
+}
+
+/// UIA returns NotSupported (`EntryReason::Unsupported`) for `IsPassword` on
+/// non-edit controls such as top-level windows, panes, and buttons when
+/// `ignoreDefaultValue` is true. Only a confirmed `true` blocks the walk, and
+/// only genuine query/access failures mark traversal incomplete.
+fn classify_button_password(result: Result<bool, EntryReason>) -> ButtonPasswordClearance {
+    match result {
+        Ok(false) | Err(EntryReason::Unsupported) => ButtonPasswordClearance::Clear,
+        Ok(true) => ButtonPasswordClearance::Protected,
+        Err(_) => ButtonPasswordClearance::Incomplete,
+    }
+}
+
+/// A button that does not implement `InvokePattern` (for example a toggle or
+/// dropdown button) can return `NotSupported` when `ignoreDefaultValue` is
+/// true. Skip it as non-invokable instead of aborting traversal for the window.
+fn classify_button_invokable(result: Result<bool, EntryReason>) -> Option<bool> {
+    match result {
+        Ok(available) => Some(available),
+        Err(EntryReason::Unsupported) => Some(false),
+        Err(_) => None,
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
     use crate::desktop::{
-        CheckResult,
+        CheckResult, EntryPlatform,
         focus::executable_basename,
+        matches_app,
         preflight::check_integrity,
         semantic::{
             self,
@@ -786,6 +817,7 @@ mod native {
             hwnd: HWND,
             application: &str,
             excluded: &[String],
+            discovery: Option<&crate::config::PrivacyConfig>,
         ) -> Result<Option<Self>, DesktopError> {
             let Some(id) = pid(hwnd) else { return Ok(None) };
             let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
@@ -802,12 +834,21 @@ mod native {
             let Some(name) = String::from_utf16(&path[..len as usize])
                 .ok()
                 .and_then(|s| executable_basename(&s))
-                .filter(|s| s.eq_ignore_ascii_case(application))
+                .filter(|s| matches_app(EntryPlatform::Windows, application, s))
             else {
                 return Ok(None);
             };
             if semantic::app_excluded(excluded, || Some(&name))
                 || win32::excluded_class(hwnd.0, excluded)
+                // Discovery discloses labels. Classify shell surfaces using the
+                // native executable, even when the caller omitted its suffix.
+                || discovery.is_some_and(|privacy| {
+                    win32::visibility(
+                        &format!("{:p}", hwnd.0),
+                        Some(&name),
+                        crate::control::policy::ObservationAllowlist(privacy),
+                    ) != crate::desktop::VisibilityOutcome::Allowed
+                })
             {
                 return Err(DesktopError::Unavailable("Application excluded".into()));
             }
@@ -822,6 +863,7 @@ mod native {
                 )
             } == 0
                 || pid(hwnd) != Some(id)
+                || !win32::visible(hwnd.0)
             {
                 return Err(semantic::stale_button());
             }
@@ -885,10 +927,10 @@ mod native {
         uia: &IUIAutomation,
         element: &IUIAutomationElement,
     ) -> Result<(), DesktopError> {
-        match boolean(uia, element, UIA_IsPasswordPropertyId, || true) {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(buttons::protected()),
-            Err(_) => Err(buttons::incomplete()),
+        match classify_button_password(boolean(uia, element, UIA_IsPasswordPropertyId, || true)) {
+            ButtonPasswordClearance::Clear => Ok(()),
+            ButtonPasswordClearance::Protected => Err(buttons::protected()),
+            ButtonPasswordClearance::Incomplete => Err(buttons::incomplete()),
         }
     }
 
@@ -992,20 +1034,9 @@ mod native {
         let mut remaining = buttons::MAX_NODES;
         let mut process = None;
         for hwnd in windows()? {
-            let Some(window) = WindowPin::read(hwnd, application, excluded)? else {
+            let Some(window) = WindowPin::read(hwnd, application, excluded, discovery)? else {
                 continue;
             };
-            // Discovery discloses labels. A grant for a specific press
-            // alone cannot make the application's controls observable.
-            if let Some(privacy) = discovery
-                && win32::visibility(
-                    &format!("{:p}", hwnd.0),
-                    Some(application),
-                    crate::control::policy::ObservationAllowlist(privacy),
-                ) != crate::desktop::VisibilityOutcome::Allowed
-            {
-                return Err(DesktopError::Unavailable("Application excluded".into()));
-            }
             if process
                 .replace(window.pid)
                 .is_some_and(|id| id != window.pid)
@@ -1038,13 +1069,13 @@ mod native {
                         && unsafe { element.CurrentIsEnabled() }
                             .map_err(unreadable)?
                             .as_bool()
-                        && boolean(
+                        && classify_button_invokable(boolean(
                             uia,
                             &element,
                             UIA_IsInvokePatternAvailablePropertyId,
                             || true,
-                        )
-                        .map_err(unreadable)?
+                        ))
+                        .ok_or_else(buttons::incomplete)?
                     {
                         candidates.push(Candidate {
                             window,
@@ -1125,7 +1156,7 @@ mod native {
                 .map_err(unreadable)?;
         candidate.check_window(uia)?;
         if candidate.identity(uia, &expected.application)? != expected
-            || WindowPin::read(candidate.window.hwnd, &expected.application, excluded)?
+            || WindowPin::read(candidate.window.hwnd, &expected.application, excluded, None)?
                 != Some(candidate.window)
         {
             return Err(semantic::stale_button());
@@ -1512,6 +1543,47 @@ mod native {
             assert_eq!(checked_boolean(&uia, &value.into()), Ok(value));
         }
     }
+
+    #[test]
+    fn uia_button_classifiers_accept_not_supported_sentinel() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .unwrap();
+        let _apartment = Apartment;
+        let uia: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        let unsupported = unsafe { uia.ReservedNotSupportedValue() }.unwrap();
+        let sentinel = checked_boolean(&uia, &unsupported.into());
+        assert_eq!(
+            classify_button_password(sentinel),
+            ButtonPasswordClearance::Clear
+        );
+        assert_eq!(classify_button_invokable(sentinel), Some(false));
+        assert_eq!(
+            classify_button_password(checked_boolean(&uia, &false.into())),
+            ButtonPasswordClearance::Clear
+        );
+        assert_eq!(
+            classify_button_password(checked_boolean(&uia, &true.into())),
+            ButtonPasswordClearance::Protected
+        );
+        assert_eq!(
+            classify_button_password(checked_boolean(&uia, &VARIANT::default())),
+            ButtonPasswordClearance::Incomplete
+        );
+        assert_eq!(
+            classify_button_invokable(checked_boolean(&uia, &true.into())),
+            Some(true)
+        );
+        assert_eq!(
+            classify_button_invokable(checked_boolean(&uia, &false.into())),
+            Some(false)
+        );
+        assert_eq!(
+            classify_button_invokable(checked_boolean(&uia, &VARIANT::default())),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1865,5 +1937,42 @@ mod tests {
         assert!(sample.nodes[1..3].iter().all(|node| node.name.is_none()));
         assert_eq!(sample.nodes[3].name.as_deref(), Some("中"));
         assert!(Reply::Snapshot(sample).into_entry(1).is_err());
+    }
+
+    #[test]
+    fn button_traversal_treats_unsupported_password_and_invoke_properties_as_non_fatal() {
+        assert_eq!(
+            classify_button_password(Ok(false)),
+            ButtonPasswordClearance::Clear
+        );
+        assert_eq!(
+            classify_button_password(Err(EntryReason::Unsupported)),
+            ButtonPasswordClearance::Clear
+        );
+        assert_eq!(
+            classify_button_password(Ok(true)),
+            ButtonPasswordClearance::Protected
+        );
+        assert_eq!(classify_button_invokable(Ok(true)), Some(true));
+        assert_eq!(classify_button_invokable(Ok(false)), Some(false));
+        assert_eq!(
+            classify_button_invokable(Err(EntryReason::Unsupported)),
+            Some(false)
+        );
+        for reason in [
+            EntryReason::AccessDenied,
+            EntryReason::NoValue,
+            EntryReason::QueryFailed,
+            EntryReason::Timeout,
+            EntryReason::FocusChanged,
+            EntryReason::Excluded,
+        ] {
+            assert_eq!(
+                classify_button_password(Err(reason)),
+                ButtonPasswordClearance::Incomplete,
+                "{reason:?}"
+            );
+            assert_eq!(classify_button_invokable(Err(reason)), None, "{reason:?}");
+        }
     }
 }
